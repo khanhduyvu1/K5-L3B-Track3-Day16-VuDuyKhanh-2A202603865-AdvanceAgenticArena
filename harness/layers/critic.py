@@ -70,7 +70,31 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._evidence import (
+    MAX_CLAIM_CHARS,
+    MAX_CLAIMS_PER_DOC,
+    MAX_SCORED_CLAIMS,
+    claim_doc_id,
+    claim_text,
+    norm,
+    quoted_pieces,
+    sources,
+    retrieved_ids,
+)
 from harness.middleware import Middleware
+
+#: Câu trả lời khi không còn claim nào kiểm chứng được.
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ để trả lời: không tìm thấy câu trích dẫn nguyên văn nào "
+    "trong các tài liệu đã đọc xác nhận được nội dung này, nên không đưa ra "
+    "số liệu hay kết luận suy đoán."
+)
+
+#: Một đoạn cứu được từ claim hỏng phải dài ít nhất ngần này (ký tự đã
+#: chuẩn hoá) VÀ ít nhất `MIN_PIECE_SHARE` độ dài claim gốc — để không
+#: giữ lại những mẩu vụn kiểu "Công ty CP Hậu cần Sao Kim" từ một câu bịa.
+MIN_PIECE_CHARS = 20
+MIN_PIECE_SHARE = 0.3
 
 
 class Critic(Middleware):
@@ -79,16 +103,52 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            report = {}
+        claims = report.get("claims")
+        claims = claims if isinstance(claims, list) else []
+        pool = retrieved_ids(ctx)
+        kept, fused = [], False
+        for claim in claims:
+            text = claim_text(claim)
+            if text is None:
+                continue  # MALFORMED: bỏ
+            normalised = norm(text)
+            if len(normalised) <= MAX_CLAIM_CHARS and sources(ctx, normalised, pool):
+                kept.append(claim)  # trích nguyên văn một dòng đã truy xuất: GIỮ NGUYÊN
+                continue
+            # Không phải trích dẫn: thử CẮT (không sửa) thành các đoạn nguyên văn.
+            floor = max(MIN_PIECE_CHARS, int(MIN_PIECE_SHARE * len(normalised)))
+            pieces = quoted_pieces(ctx, text, pool, floor)
+            pieces = [(p, d) for p, d in pieces if len(norm(p)) <= MAX_CLAIM_CHARS]
+            kept.extend({**claim, "text": piece, "doc_id": doc} for piece, doc in pieces)
+            # Một câu ghép từ HAI tài liệu khác nhau = hai nguồn mâu thuẫn bị
+            # trộn làm một (kiểu (c)): nêu cả hai phía rồi abstain.
+            fused = fused or len({doc for _, doc in pieces}) >= 2
+            # Không cắt được gì: đây là bịa -> bỏ.
+
+        report["claims"] = _within_limits(kept)
+        if not report["claims"]:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = ABSTAIN_ANSWER
+            return report
+        if fused:
+            report["abstain"] = True
+        report["citations"] = sorted({claim_doc_id(c) for c in report["claims"] if claim_doc_id(c)})
+        return report
+
+
+def _within_limits(claims: list) -> list:
+    """Bỏ claim trùng lặp và claim vượt trần của scorer (REDUNDANT/EXCESS)."""
+    out, seen, per_doc = [], set(), {}
+    for claim in claims:
+        key = norm(claim_text(claim))
+        doc = claim_doc_id(claim)
+        if key in seen or per_doc.get(doc, 0) >= MAX_CLAIMS_PER_DOC:
+            continue
+        seen.add(key)
+        per_doc[doc] = per_doc.get(doc, 0) + 1
+        out.append(claim)
+    return out[:MAX_SCORED_CLAIMS]

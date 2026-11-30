@@ -59,6 +59,14 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._evidence import (
+    claim_doc_id,
+    claim_text,
+    norm,
+    quotes,
+    retrieved_ids,
+    sources,
+)
 from harness.middleware import Middleware
 
 
@@ -68,16 +76,26 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+        # Chỉ gắn vào tài liệu lượt chạy ĐÃ truy xuất (ngược lại: UNRETRIEVED).
+        pool = retrieved_ids(ctx)
+        fixed = []
+        for claim in claims:
+            text = claim_text(claim)
+            if text is not None:
+                normalised = norm(text)
+                current = claim_doc_id(claim)
+                # Đúng khi: doc đã truy xuất VÀ câu khớp nguyên văn một DÒNG của nó.
+                if not (current in pool and quotes(ctx, current, normalised)):
+                    found = sources(ctx, normalised, pool)
+                    if found:  # đổi nguồn, GIỮ NGUYÊN chữ
+                        claim = {**claim, "doc_id": found[0]}
+                    # không tìm được nguồn: để `critic` xử lý, không bịa doc_id
+            fixed.append(claim)
+        report["claims"] = fixed
+        report["citations"] = sorted(
+            {claim_doc_id(c) for c in fixed if claim_doc_id(c)}
+        )
+        return report
