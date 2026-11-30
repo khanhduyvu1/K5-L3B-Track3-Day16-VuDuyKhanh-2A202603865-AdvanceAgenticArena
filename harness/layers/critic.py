@@ -70,7 +70,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from harness.layers._evidence import (
+from harness.layers.citation_checker import (
     MAX_CLAIM_CHARS,
     MAX_CLAIMS_PER_DOC,
     MAX_SCORED_CLAIMS,
